@@ -160,8 +160,8 @@ jobs:
       - name: Validate docker-compose configuration
         run: |
           cp .env.example .env
-          docker compose config --quiet
-          docker compose --profile tunnel config --quiet
+          DOLA_CLIENT_KEY=dummy-ci-key docker compose config --quiet
+          DOLA_CLIENT_KEY=dummy-ci-key CLOUDFLARE_TUNNEL_TOKEN=dummy-ci-token docker compose --profile tunnel config --quiet
           rm -f .env
           echo "docker-compose validation passed."
 
