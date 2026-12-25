@@ -241,13 +241,11 @@ jobs:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes \
-            "${DEPLOY_USER}@${DEPLOY_HOST}" "bash -s -- '$GHCR_USER'" <<'REMOTE'
+          SSH_CMD="ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes ${DEPLOY_USER}@${DEPLOY_HOST}"
+          printf '%s\n' "$GHCR_TOKEN" | $SSH_CMD "docker login ghcr.io -u '$GHCR_USER' --password-stdin"
+          $SSH_CMD "bash -s" <<'REMOTE'
           set -euo pipefail
-          GHCR_USER="$1"
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-
-          docker login ghcr.io -u "$GHCR_USER" --password-stdin
 
           cd /opt/router
           docker compose --profile tunnel pull dola
