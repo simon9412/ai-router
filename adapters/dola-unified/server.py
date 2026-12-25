@@ -128,6 +128,7 @@ from dola_pool.dialogue import dola_responder, failure_text, upstream_error, wor
 from dola_pool.dialogue.prompt_context import dispatch_prompt, reference_supplement
 from dola_pool.generation import sites
 from dola_pool.generation import chat_gen
+from dola_pool.generation import openai_compat
 from dola_pool.media import metadata, object_storage, upscale, video_link
 from dola_pool.media.metadata import RATIO_TO_DIMENSIONS as RATIO_TO_DIMENSIONS
 from dola_pool.media.references import (
@@ -3119,7 +3120,7 @@ def _chat_sse_chunk(model: str, delta: dict, finish=None, *, chat_id: str = "", 
 
 @app.post("/v1/chat/completions")
 async def create_chat_completion(request: Request, authorization: str | None = Header(default=None)):
-    """OpenAI 兼容聊天（流式 / 非流式），走 Dola 纯 API 号池。"""
+    """OpenAI 兼容聊天（流式 / 非流式，含 Prompt 模拟 Tool Calling），走 Dola 纯 API 号池。"""
     client = _auth(authorization)
     try:
         raw = await request.json()
@@ -3130,15 +3131,21 @@ async def create_chat_completion(request: Request, authorization: str | None = H
     messages = raw.get("messages")
     if not isinstance(messages, list) or not messages:
         raise HTTPException(422, "messages is required")
-    prompt = _chat_prompt(messages)
+    prompt, active_tools = openai_compat.prompt_from_chat_messages(
+        messages,
+        tools=raw.get("tools"),
+        tool_choice=raw.get("tool_choice"),
+    )
     if not prompt:
         raise HTTPException(422, "messages must contain text")
+    allowed_names = {t["name"] for t in active_tools} if active_tools else None
     model = str(raw.get("model") or "dola-fast").strip().lower()
     if not chat_gen.is_chat_model(model):
         raise HTTPException(422, f"不支持的聊天模型 {model!r}，可用：{'、'.join(chat_gen.CHAT_MODELS)}")
     stream = bool(raw.get("stream"))
     chat_id = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
+    prompt_tokens = openai_compat.estimate_tokens(prompt)
 
     if stream:
         loop = asyncio.get_running_loop()
@@ -3160,14 +3167,17 @@ async def create_chat_completion(request: Request, authorization: str | None = H
         async def gen():
             task = asyncio.create_task(run())
             sent_role = False
+            splitter = openai_compat.ToolStreamSplitter() if active_tools else None
             try:
                 while True:
                     item = await queue.get()
                     if isinstance(item, str):
-                        if not sent_role:
-                            sent_role = True
-                            yield _chat_sse_chunk(model, {"role": "assistant", "content": ""}, chat_id=chat_id, created=created)
-                        yield _chat_sse_chunk(model, {"content": item}, chat_id=chat_id, created=created)
+                        emit_text = splitter.feed(item) if splitter else item
+                        if emit_text:
+                            if not sent_role:
+                                sent_role = True
+                                yield _chat_sse_chunk(model, {"role": "assistant", "content": ""}, chat_id=chat_id, created=created)
+                            yield _chat_sse_chunk(model, {"content": emit_text}, chat_id=chat_id, created=created)
                         continue
                     kind, payload = item
                     if kind == "__error__":
@@ -3175,10 +3185,31 @@ async def create_chat_completion(request: Request, authorization: str | None = H
                         yield "data: " + json.dumps(err, ensure_ascii=False) + "\n\n"
                         yield "data: [DONE]\n\n"
                         break
+                    calls = []
+                    if splitter:
+                        tail_text, calls = splitter.finish(allowed_names=allowed_names)
+                        if tail_text:
+                            if not sent_role:
+                                sent_role = True
+                                yield _chat_sse_chunk(model, {"role": "assistant", "content": ""}, chat_id=chat_id, created=created)
+                            yield _chat_sse_chunk(model, {"content": tail_text}, chat_id=chat_id, created=created)
                     if not sent_role:
                         sent_role = True
                         yield _chat_sse_chunk(model, {"role": "assistant", "content": ""}, chat_id=chat_id, created=created)
-                    yield _chat_sse_chunk(model, {}, finish="stop", chat_id=chat_id, created=created)
+                    if calls:
+                        delta_calls = [
+                            {
+                                "index": idx,
+                                "id": tc["call_id"],
+                                "type": "function",
+                                "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                            }
+                            for idx, tc in enumerate(calls)
+                        ]
+                        yield _chat_sse_chunk(model, {"tool_calls": delta_calls}, chat_id=chat_id, created=created)
+                        yield _chat_sse_chunk(model, {}, finish="tool_calls", chat_id=chat_id, created=created)
+                    else:
+                        yield _chat_sse_chunk(model, {}, finish="stop", chat_id=chat_id, created=created)
                     yield "data: [DONE]\n\n"
                     break
             finally:
@@ -3194,7 +3225,24 @@ async def create_chat_completion(request: Request, authorization: str | None = H
         result = await chat_gen.chat_completion(pool, prompt=prompt, model=model)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, str(exc)[:600]) from exc
-    text = result.get("text", "")
+    raw_text = result.get("text", "")
+    completion_tokens = openai_compat.estimate_tokens(raw_text)
+    if active_tools:
+        text, calls = openai_compat.parse_tool_calls(raw_text, allowed_names=allowed_names)
+    else:
+        text, calls = raw_text, []
+    msg: dict = {"role": "assistant", "content": text if (text or not calls) else None}
+    finish_reason = "stop"
+    if calls:
+        msg["tool_calls"] = [
+            {
+                "id": tc["call_id"],
+                "type": "function",
+                "function": {"name": tc["name"], "arguments": tc["arguments"]},
+            }
+            for tc in calls
+        ]
+        finish_reason = "tool_calls"
     response = {
         "id": chat_id,
         "object": "chat.completion",
@@ -3202,13 +3250,281 @@ async def create_chat_completion(request: Request, authorization: str | None = H
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
-            "finish_reason": "stop",
+            "message": msg,
+            "finish_reason": finish_reason,
         }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
     }
-    print(f"[chat] {client.get('api_key_name') or ''} {model} -> {result.get('account')} {result.get('elapsed')}s", flush=True)
+    print(f"[chat] {client.get('api_key_name') or ''} {model} -> {result.get('account')} {result.get('elapsed')}s tools={len(calls)}", flush=True)
     return response
+
+
+@app.post("/v1/responses")
+async def create_response(request: Request, authorization: str | None = Header(default=None)):
+    """OpenAI Responses API（流式 / 非流式，含 Prompt 模拟 function_call 工具调用）。"""
+    client = _auth(authorization)
+    try:
+        raw = await request.json()
+    except Exception:
+        raise HTTPException(400, "invalid json body")
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "invalid json body")
+    prompt, active_tools = openai_compat.prompt_from_responses_input(
+        raw.get("input"),
+        instructions=raw.get("instructions"),
+        tools=raw.get("tools"),
+        tool_choice=raw.get("tool_choice"),
+    )
+    if not prompt:
+        raise HTTPException(422, "input must contain text")
+    allowed_names = {t["name"] for t in active_tools} if active_tools else None
+    model = str(raw.get("model") or "dola-fast").strip().lower()
+    if not chat_gen.is_chat_model(model):
+        raise HTTPException(422, f"不支持的聊天模型 {model!r}，可用：{'、'.join(chat_gen.CHAT_MODELS)}")
+    stream = bool(raw.get("stream"))
+    response_id = "resp_" + uuid.uuid4().hex[:24]
+    msg_item_id = "msg_" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+    prompt_tokens = openai_compat.estimate_tokens(prompt)
+
+    if stream:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def on_delta(text: str) -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, text)
+            except RuntimeError:
+                pass
+
+        async def run() -> None:
+            try:
+                result = await chat_gen.chat_completion(pool, prompt=prompt, model=model, on_delta=on_delta)
+                await queue.put(("__done__", result))
+            except Exception as exc:  # noqa: BLE001
+                await queue.put(("__error__", exc))
+
+        async def gen():
+            task = asyncio.create_task(run())
+            splitter = openai_compat.ToolStreamSplitter() if active_tools else None
+            msg_started = False
+            text_acc: list[str] = []
+            raw_len = 0
+            try:
+                base_resp = openai_compat.build_response_object(
+                    response_id=response_id,
+                    created=created,
+                    model=model,
+                    text="",
+                    status="in_progress",
+                )
+                base_resp["output"] = []
+                yield openai_compat.sse_event("response.created", {"type": "response.created", "response": base_resp})
+                yield openai_compat.sse_event("response.in_progress", {"type": "response.in_progress", "response": base_resp})
+
+                def open_message_events():
+                    item_obj = {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    }
+                    part_obj = {"type": "output_text", "text": "", "annotations": []}
+                    return (
+                        openai_compat.sse_event("response.output_item.added", {
+                            "type": "response.output_item.added",
+                            "output_index": 0,
+                            "item": item_obj,
+                        }),
+                        openai_compat.sse_event("response.content_part.added", {
+                            "type": "response.content_part.added",
+                            "item_id": msg_item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": part_obj,
+                        }),
+                    )
+
+                while True:
+                    item = await queue.get()
+                    if isinstance(item, str):
+                        raw_len += len(item)
+                        emit_text = splitter.feed(item) if splitter else item
+                        if emit_text:
+                            if not msg_started:
+                                msg_started = True
+                                for ev in open_message_events():
+                                    yield ev
+                            text_acc.append(emit_text)
+                            yield openai_compat.sse_event("response.output_text.delta", {
+                                "type": "response.output_text.delta",
+                                "item_id": msg_item_id,
+                                "output_index": 0,
+                                "content_index": 0,
+                                "delta": emit_text,
+                            })
+                        continue
+
+                    kind, payload = item
+                    if kind == "__error__":
+                        failed = openai_compat.build_response_object(
+                            response_id=response_id,
+                            created=created,
+                            model=model,
+                            text="",
+                            status="failed",
+                            prompt_tokens=prompt_tokens,
+                        )
+                        failed["error"] = {"code": "upstream_error", "message": str(payload)[:600]}
+                        yield openai_compat.sse_event("response.failed", {"type": "response.failed", "response": failed})
+                        break
+
+                    calls = []
+                    if splitter:
+                        tail_text, calls = splitter.finish(allowed_names=allowed_names)
+                        if tail_text:
+                            if not msg_started:
+                                msg_started = True
+                                for ev in open_message_events():
+                                    yield ev
+                            text_acc.append(tail_text)
+                            yield openai_compat.sse_event("response.output_text.delta", {
+                                "type": "response.output_text.delta",
+                                "item_id": msg_item_id,
+                                "output_index": 0,
+                                "content_index": 0,
+                                "delta": tail_text,
+                            })
+
+                    full_text = "".join(text_acc)
+                    next_idx = 0
+                    if msg_started or not calls:
+                        if not msg_started:
+                            msg_started = True
+                            for ev in open_message_events():
+                                yield ev
+                        yield openai_compat.sse_event("response.output_text.done", {
+                            "type": "response.output_text.done",
+                            "item_id": msg_item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "text": full_text,
+                        })
+                        part_done = {"type": "output_text", "text": full_text, "annotations": []}
+                        yield openai_compat.sse_event("response.content_part.done", {
+                            "type": "response.content_part.done",
+                            "item_id": msg_item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": part_done,
+                        })
+                        yield openai_compat.sse_event("response.output_item.done", {
+                            "type": "response.output_item.done",
+                            "output_index": 0,
+                            "item": {
+                                "id": msg_item_id,
+                                "type": "message",
+                                "status": "completed",
+                                "role": "assistant",
+                                "content": [part_done],
+                            },
+                        })
+                        next_idx = 1
+
+                    for tc in calls:
+                        fc_id = "fc_" + uuid.uuid4().hex[:24]
+                        tc["item_id"] = fc_id
+                        yield openai_compat.sse_event("response.output_item.added", {
+                            "type": "response.output_item.added",
+                            "output_index": next_idx,
+                            "item": {
+                                "id": fc_id,
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": tc["call_id"],
+                                "name": tc["name"],
+                                "arguments": "",
+                            },
+                        })
+                        yield openai_compat.sse_event("response.function_call_arguments.delta", {
+                            "type": "response.function_call_arguments.delta",
+                            "item_id": fc_id,
+                            "output_index": next_idx,
+                            "delta": tc["arguments"],
+                        })
+                        yield openai_compat.sse_event("response.function_call_arguments.done", {
+                            "type": "response.function_call_arguments.done",
+                            "item_id": fc_id,
+                            "output_index": next_idx,
+                            "arguments": tc["arguments"],
+                        })
+                        yield openai_compat.sse_event("response.output_item.done", {
+                            "type": "response.output_item.done",
+                            "output_index": next_idx,
+                            "item": {
+                                "id": fc_id,
+                                "type": "function_call",
+                                "status": "completed",
+                                "call_id": tc["call_id"],
+                                "name": tc["name"],
+                                "arguments": tc["arguments"],
+                            },
+                        })
+                        next_idx += 1
+
+                    comp_tokens = max(openai_compat.estimate_tokens(full_text), raw_len // 2)
+                    completed = openai_compat.build_response_object(
+                        response_id=response_id,
+                        created=created,
+                        model=model,
+                        text=full_text,
+                        tool_calls=calls,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=comp_tokens,
+                        status="completed",
+                        message_item_id=msg_item_id,
+                    )
+                    yield openai_compat.sse_event("response.completed", {
+                        "type": "response.completed",
+                        "response": completed,
+                    })
+                    break
+            finally:
+                task.cancel()
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+        )
+
+    try:
+        result = await chat_gen.chat_completion(pool, prompt=prompt, model=model)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, str(exc)[:600]) from exc
+    raw_text = result.get("text", "")
+    completion_tokens = openai_compat.estimate_tokens(raw_text)
+    if active_tools:
+        text, calls = openai_compat.parse_tool_calls(raw_text, allowed_names=allowed_names)
+    else:
+        text, calls = raw_text, []
+    print(f"[responses] {client.get('api_key_name') or ''} {model} -> {result.get('account')} {result.get('elapsed')}s tools={len(calls)}", flush=True)
+    return openai_compat.build_response_object(
+        response_id=response_id,
+        created=created,
+        model=model,
+        text=text,
+        tool_calls=calls,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        status="completed",
+        message_item_id=msg_item_id,
+    )
 
 
 @app.post("/v1/images/generations")

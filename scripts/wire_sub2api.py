@@ -189,8 +189,11 @@ def main() -> int:
         }
         if name == "dola-unified":
             # Seedance（视频）在 Sub2API 走 Ark 任务接口，要求账号显式声明 seedance 能力；
-            # 聊天走 chat_completions；其它模型（如生图）默认放行。
-            creds["openai_capabilities"] = ["chat_completions", "seedance"]
+            # 同时声明 openai_responses 与 chat_completions，使 Sub2API 可直接透传 /v1/responses。
+            creds["openai_capabilities"] = ["openai_responses", "chat_completions", "seedance"]
+        elif name == "workbuddy":
+            # 同时支持 Responses API 与 Chat Completions，兼容所有客户端。
+            creds["openai_capabilities"] = ["openai_responses", "chat_completions"]
         current = existing.get(name)
         if current:
             status, payload = call(

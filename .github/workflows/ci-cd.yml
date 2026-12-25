@@ -16,9 +16,6 @@ permissions:
   contents: read
   packages: write
 
-env:
-  IMAGE_NAME: ghcr.io/simon9412/ai-router-dola
-
 jobs:
   validate:
     name: Validate & Unit Test
@@ -47,6 +44,7 @@ jobs:
             adapters/dola-unified/server.py \
             adapters/dola-unified/dola_pool/scheduling/browser_pool.py \
             adapters/dola-unified/dola_pool/generation/chat_gen.py \
+            adapters/dola-unified/dola_pool/generation/openai_compat.py \
             adapters/dola-unified/dola_pool/generation/image_gen.py \
             adapters/dola-unified/dola_pool/identity/user_store.py \
             adapters/dola-unified/protocol/dola_pure_api.py
@@ -154,6 +152,43 @@ jobs:
           assert dola_pure_api.cookie_dict(s).get("ck") == "val"
           s.close()
 
+          # 6. /v1/responses & prompt-based tool calling compatibility
+          from dola_pool.generation import openai_compat
+          tools = [{"type": "function", "name": "read_file", "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+          prompt_c, active_c = openai_compat.prompt_from_chat_messages(
+              [{"role": "user", "content": "read a.txt"}], tools=tools, tool_choice="auto"
+          )
+          assert "read_file" in prompt_c and len(active_c) == 1
+          prompt_r, active_r = openai_compat.prompt_from_responses_input(
+              [
+                  {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "read a.txt"}]},
+                  {"type": "function_call", "name": "read_file", "call_id": "c1", "arguments": '{"path":"a.txt"}'},
+                  {"type": "function_call_output", "call_id": "c1", "output": "hello"},
+              ],
+              instructions="Be concise", tools=tools,
+          )
+          assert "Be concise" in prompt_r and "<tool_result" in prompt_r and len(active_r) == 1
+
+          splitter = openai_compat.ToolStreamSplitter()
+          out1 = splitter.feed("Let me check <tool_")
+          out2 = splitter.feed('call>```json\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```</tool_call>')
+          tail, calls = splitter.finish(allowed_names={"read_file"})
+          assert (out1 + out2 + tail).strip() == "Let me check", (out1, out2, tail)
+          assert len(calls) == 1 and calls[0]["name"] == "read_file" and calls[0]["arguments"] == '{"path":"a.txt"}', calls
+
+          _, ignored = openai_compat.parse_tool_calls(
+              '<tool_call>{"name":"unknown_tool","arguments":{}}</tool_call>',
+              allowed_names={"read_file"},
+          )
+          assert ignored == []
+
+          resp_obj = openai_compat.build_response_object(
+              response_id="resp_1", created=1, model="dola-fast", text="ok", tool_calls=calls,
+              prompt_tokens=10, completion_tokens=5,
+          )
+          assert resp_obj["object"] == "response" and resp_obj["output"][1]["type"] == "function_call"
+
           print("CI_UNIT_TESTS_PASSED")
           EOF
 
@@ -184,6 +219,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set dynamic image name
+        id: meta
+        run: |
+          OWNER_LC=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/${OWNER_LC}/ai-router-dola" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -191,24 +232,40 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   deploy:
-    name: Deploy to vpn-sg
+    name: Deploy to server
     runs-on: ubuntu-latest
     needs: build-and-push
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true')
     concurrency:
-      group: deploy-vpn-sg
+      group: deploy-server
       cancel-in-progress: false
     steps:
+      - name: Check deploy secrets
+        id: check
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "Deploy secrets not configured (e.g. forked repo); skipping deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout
+        if: steps.check.outputs.ready == 'true'
         uses: actions/checkout@v4
 
       - name: Configure SSH
+        if: steps.check.outputs.ready == 'true'
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
@@ -221,6 +278,7 @@ jobs:
           chmod 644 ~/.ssh/known_hosts
 
       - name: Sync orchestration files (never touch .env or data/)
+        if: steps.check.outputs.ready == 'true'
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -235,6 +293,7 @@ jobs:
             deploy/ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/router/deploy/"
 
       - name: Pull image, restart stack, and verify health
+        if: steps.check.outputs.ready == 'true'
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
