@@ -1,0 +1,61 @@
+# --- secrets / local config ---
+.env.local
+cookies.txt
+*.log
+
+# --- account state (contains real login sessions + emails) ---
+accounts/
+
+# --- databases (API keys, task history, account metadata) ---
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# --- generated media ---
+downloads/
+refs/
+
+# --- one-click update hand-off files (updater.py) ---
+update/
+
+# --- probe / debug artifacts (contain live session snippets) ---
+/*.html
+/*.png
+/*.jpg
+/*.json
+/*.txt
+!requirements.txt
+!README.md
+!deploy-constraints.txt
+!deploy-extra-requirements.txt
+!deploy-cloak-requirements.txt
+
+# --- one-off debug script (contains a signed CDN url) ---
+dl_now.py
+
+# --- python ---
+__pycache__/
+.venv/
+# start-local.ps1 / start-local.sh 放在项目目录里的浏览器内核和 pip 缓存
+/.browsers/
+/.cache/
+*.pyc
+
+# --- deployment secrets / local backups (added locally) ---
+dola.env
+*.bak-*
+
+# --- 服务器专属文件（服务器目录本身是个 git 工作副本，这些不进仓库）---
+# run.sh 里是真实的 DOLA_PUBLIC_BASE 与 DOLA_API_KEYS；仓库里只有 deploy/run.sh.example
+/run.sh
+/service.sh
+/healthcheck.sh
+/DEPLOY-BT.md
+/.pytest_cache/
+# cred_store.py 的加密密钥（用来解密 accounts/<号>/ 里的 cookie）；泄漏 = 号全丢
+/cred.key
+*.key
+debug/
+.handoff/
+HANDOFF.md

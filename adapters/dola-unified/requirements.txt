@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+python-multipart
+aiohttp
+requests
+kdl==0.2.21
+PySocks
+pydantic
+patchright
+python-dotenv
+pillow
+pycryptodome
+cryptography

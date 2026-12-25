@@ -1,0 +1,29 @@
+# GCP-SG 生产环境 Caddy 反代模板
+#
+# 用法：
+#   1. 把 router.example.com 换成你的真实域名（DNS A 记录指向 GCP-SG 公网 IP）
+#   2. 保持 .env 里 ROUTER_BIND_HOST=127.0.0.1（不要把 3 个管理后台暴露公网）
+#   3. .env 里设置 DOLA_PUBLIC_BASE=https://router.example.com
+#   4. 复制为 /etc/caddy/Caddyfile 后执行 `sudo systemctl reload caddy`
+#
+# 管理面板通过 SSH 隧道访问：
+#   ssh -L 18080:127.0.0.1:18080 -L 8788:127.0.0.1:8788 -L 18081:127.0.0.1:18081 user@gcp-sg-ip
+
+router.example.com {
+	# OpenAI 兼容统一入口（Sub2API）
+	handle /v1/* {
+		reverse_proxy 127.0.0.1:18080 {
+			flush_interval -1
+		}
+	}
+
+	# Dola 生图 / 视频静态资源（对应 DOLA_PUBLIC_BASE）
+	handle /videos/* {
+		reverse_proxy 127.0.0.1:18081
+	}
+
+	# 其余路径（包括 Sub2API / WorkBuddy / Dola 管理后台）全部拒绝公网访问
+	handle {
+		respond "Not Found" 404
+	}
+}

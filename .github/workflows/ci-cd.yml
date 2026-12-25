@@ -1,0 +1,281 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy to vpn-sg after image push"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/simon9412/ai-router-dola
+
+jobs:
+  validate:
+    name: Validate & Unit Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Guard against tracked secrets
+        run: |
+          if git ls-files | grep -E '(^|/)\.env$|^data/|\.db($|-)|creds\.json$|cookie_state\.json$|\.pem$|\.key$'; then
+            echo "::error::Sensitive files detected in git index!"
+            exit 1
+          fi
+          echo "Secret guard passed."
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python syntax check
+        run: |
+          python -m py_compile \
+            scripts/wire_sub2api.py \
+            adapters/dola-unified/server.py \
+            adapters/dola-unified/dola_pool/scheduling/browser_pool.py \
+            adapters/dola-unified/dola_pool/generation/chat_gen.py \
+            adapters/dola-unified/dola_pool/generation/image_gen.py \
+            adapters/dola-unified/dola_pool/identity/user_store.py \
+            adapters/dola-unified/protocol/dola_pure_api.py
+
+      - name: Run targeted unit tests
+        run: |
+          python -m pip install --quiet requests
+          python - <<'EOF'
+          import asyncio
+          import importlib
+          import os
+          import sys
+          import tempfile
+          import types
+          from contextlib import asynccontextmanager
+          from pathlib import Path
+          from unittest.mock import patch
+
+          sys.path.insert(0, str(Path("adapters/dola-unified").resolve()))
+
+          # Stub browser_pool since aiohttp is only installed inside the runtime image
+          fake_bp = types.ModuleType("dola_pool.scheduling.browser_pool")
+          fake_bp.classify_upstream_failure = lambda msg: "other"
+          sys.modules["dola_pool.scheduling.browser_pool"] = fake_bp
+
+          from dola_pool.generation import chat_gen, image_gen
+          from protocol import dola_pure_api
+
+          # 1. chat payload hook
+          assert chat_gen._chat_payload_hook(0, None) is None
+          pro_hook = chat_gen._chat_payload_hook(chat_gen.CHAT_MODELS["dola-pro"]["deep_think"], None)
+          p = {"option": {}, "ext": {}}
+          pro_hook(p)
+          assert p["option"]["need_deep_think"] == 3 and p["ext"]["use_deep_think"] == "3"
+          ds_hook = chat_gen._chat_payload_hook(0, chat_gen.CHAT_MODELS["deepseek-v4.1-flash-dola"]["web_model"])
+          p2 = {"messages": [{"local_message_id": "m1"}], "option": {}, "ext": {}}
+          ds_hook(p2)
+          assert p2["option"]["model_config"]["model_item_key"] == "deepseek-v4.1-flash-dola"
+
+          # 2. streaming must not retry after emitting delta
+          calls = []
+          class FakePool:
+              BLOCKED_GROUPS = set()
+              def __init__(self):
+                  self.semaphore = asyncio.Semaphore(2)
+                  self._locks = {}
+              def _sorted_accounts(self):
+                  return [
+                      {"name": "acc1", "site": "dola", "group": "ok", "scheduling": True, "login_ok": 1, "cooling": False},
+                      {"name": "acc2", "site": "dola", "group": "ok", "scheduling": True, "login_ok": 1, "cooling": False},
+                  ]
+              def is_pure_account(self, name): return True
+              def egress_throttle_remaining(self, name): return 0
+              @asynccontextmanager
+              async def _use_account(self, name, activity): yield
+              def note_egress_throttle(self, name, msg): pass
+              def note_account_throttle(self, name, msg): pass
+              def clear_egress_throttle(self, name): pass
+              def touch_last_used(self, name): pass
+
+          def fake_run_one(*, on_delta, **kwargs):
+              calls.append(kwargs["account"])
+              on_delta("partial-")
+              raise RuntimeError("stream interrupted")
+
+          with patch.object(chat_gen, "_run_one", side_effect=fake_run_one):
+              try:
+                  asyncio.run(chat_gen.chat_completion(FakePool(), prompt="hi", model="dola-fast", on_delta=lambda _: None, max_attempts=3))
+                  raise AssertionError("expected RuntimeError")
+              except RuntimeError:
+                  pass
+          assert calls == ["acc1"], calls
+
+          # 3. image download proxy fallback
+          class FakeResp:
+              status_code = 200
+              content = b"PNGDATA"
+              headers = {"Content-Type": "image/png"}
+          seen = []
+          def fake_get(url, timeout=120, headers=None, proxies=None):
+              seen.append(proxies)
+              if proxies == {"http": None, "https": None}:
+                  raise OSError("direct blocked")
+              return FakeResp()
+          with tempfile.TemporaryDirectory() as td:
+              with patch.object(image_gen.requests, "get", side_effect=fake_get):
+                  out = image_gen._download("https://cdn.example/a.png", Path(td), "i1", proxy="http://127.0.0.1:7890")
+                  assert out.read_bytes() == b"PNGDATA"
+          assert len(seen) == 2
+
+          # 4. env-driven admin password seed
+          with tempfile.TemporaryDirectory() as td:
+              with patch.dict(os.environ, {"DOLA_ADMIN_USER": "ops_owner", "DOLA_ADMIN_PASSWORD": "StrongCiPassword!99"}):
+                  import config
+                  with patch.object(config, "POOL_DB_PATH", os.path.join(td, "pool.db")):
+                      from dola_pool.identity import user_store
+                      importlib.reload(user_store)
+                      user_store._seed()
+                      assert user_store.verify_login("ops_owner", "StrongCiPassword!99") is not None
+                      assert user_store.verify_login("ops_owner", "admin123") is None
+
+          # 5. session helper compatibility
+          s = dola_pure_api._new_http_session()
+          s.cookies.set("ck", "val", domain=".dola.com", path="/")
+          assert dola_pure_api.cookie_dict(s).get("ck") == "val"
+          s.close()
+
+          print("CI_UNIT_TESTS_PASSED")
+          EOF
+
+      - name: Validate docker-compose configuration
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose --profile tunnel config --quiet
+          rm -f .env
+          echo "docker-compose validation passed."
+
+  build-and-push:
+    name: Build & Push dola-unified Image
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./adapters/dola-unified
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to vpn-sg
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true')
+    concurrency:
+      group: deploy-vpn-sg
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Sync orchestration files (never touch .env or data/)
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          rsync -az -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            docker-compose.yml .env.example "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/router/"
+          rsync -az --delete --exclude '__pycache__' \
+            -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            scripts/ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/router/scripts/"
+          rsync -az --delete \
+            -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            deploy/ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/router/deploy/"
+
+      - name: Pull image, restart stack, and verify health
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" "bash -s -- '$GHCR_USER'" <<'REMOTE'
+          set -euo pipefail
+          GHCR_USER="$1"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+          docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+          cd /opt/router
+          docker compose --profile tunnel pull dola
+          docker compose --profile tunnel up -d --no-build --remove-orphans
+          docker image prune -f >/dev/null || true
+
+          # Wait for healthcheck-enabled services
+          for i in $(seq 1 30); do
+            bad=$(docker compose --profile tunnel ps --format "{{.Name}}:{{.Health}}" | grep -E "starting|unhealthy" | wc -l || true)
+            if [ "$bad" -eq 0 ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          docker compose --profile tunnel ps
+
+          # Assert critical services
+          for c in router-sub2api router-workbuddy router-dola router-postgres router-redis; do
+            st=$(docker inspect -f "{{.State.Health.Status}}" "$c")
+            echo "$c health=$st"
+            [ "$st" = "healthy" ]
+          done
+          cf_state=$(docker inspect -f "{{.State.Status}}" router-cloudflared)
+          echo "router-cloudflared state=$cf_state"
+          [ "$cf_state" = "running" ]
+
+          vpn_state=$(systemctl is-active sing-box)
+          echo "sing-box state=$vpn_state"
+          [ "$vpn_state" = "active" ]
+          REMOTE

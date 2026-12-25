@@ -1,0 +1,247 @@
+name: router
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+# =============================================================================
+# router：Sub2API 中转站 + WorkBuddy/Dola 适配器
+#
+#   客户端 -> Sub2API(18080) -> workbuddy 适配器(8788) -> WorkBuddy
+#                            -> dola 适配器(18081)      -> dola.com
+#
+# 说明：
+#   - 项目名固定为 router，容器/网络/卷都带 router 前缀，不碰本机已有资源。
+#   - 所有端口默认只绑定 127.0.0.1；上服务器时改 .env 的 ROUTER_BIND_HOST。
+#   - 数据：Sub2API/PG/Redis 用命名卷；两个适配器用 ./data 下目录，方便备份。
+# =============================================================================
+
+services:
+  sub2api:
+    image: weishaw/sub2api:0.2.32
+    container_name: router-sub2api
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      nofile:
+        soft: 100000
+        hard: 100000
+    mem_limit: 320m
+    logging: *default-logging
+    ports:
+      - "${SUB2API_BIND_HOST:-${ROUTER_BIND_HOST:-127.0.0.1}}:${SUB2API_PORT:-18080}:8080"
+    environment:
+      # 首启自动初始化（Docker 必需）
+      AUTO_SETUP: "true"
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "8080"
+      SERVER_MODE: "release"
+      RUN_MODE: "${RUN_MODE:-simple}"
+      SIMPLE_MODE_AUTO_CREATE_DEFAULT_GROUPS: "true"
+
+      # PostgreSQL
+      DATABASE_HOST: postgres
+      DATABASE_PORT: "5432"
+      DATABASE_USER: "${POSTGRES_USER:-sub2api}"
+      DATABASE_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      DATABASE_DBNAME: "${POSTGRES_DB:-sub2api}"
+      DATABASE_SSLMODE: "disable"
+
+      # Redis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
+      REDIS_DB: "0"
+
+      # 管理员（首启自动创建）
+      ADMIN_EMAIL: "${ADMIN_EMAIL:-admin@router.local}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}"
+      JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET in .env}"
+      TOTP_ENCRYPTION_KEY: "${TOTP_ENCRYPTION_KEY:?set TOTP_ENCRYPTION_KEY in .env}"
+
+      TZ: "${TZ:-Asia/Shanghai}"
+
+      # 适配器在内部网络走 HTTP：放开 URL 校验（容器只绑回环，不直接暴露公网）
+      SECURITY_URL_ALLOWLIST_ENABLED: "false"
+      SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP: "true"
+      SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS: "true"
+      # 两个适配器只提供 HTTP/SSE，没有 Responses WebSocket 端点
+      GATEWAY_OPENAI_WS_FORCE_HTTP: "true"
+    volumes:
+      - sub2api_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - router-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  postgres:
+    image: postgres:18-alpine
+    container_name: router-postgres
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *default-logging
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50"]
+    environment:
+      # postgres:18 的默认 PGDATA 在匿名卷里，必须显式压到命名卷目录
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: "${POSTGRES_USER:-sub2api}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: "${POSTGRES_DB:-sub2api}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - router-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-sub2api} -d ${POSTGRES_DB:-sub2api} && psql -U ${POSTGRES_USER:-sub2api} -d ${POSTGRES_DB:-sub2api} -Atqc 'SELECT 1' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
+
+  redis:
+    image: redis:8-alpine
+    container_name: router-redis
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *default-logging
+    command:
+      - redis-server
+      - --save
+      - "60"
+      - "1"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - "64mb"
+      - --maxmemory-policy
+      - allkeys-lru
+      - --requirepass
+      - "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
+    environment:
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - redis_data:/data
+    networks:
+      - router-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  workbuddy:
+    image: ghcr.io/niyouqianma/workbuddy2api-hub:v2.8.5
+    container_name: router-workbuddy
+    restart: unless-stopped
+    mem_limit: 320m
+    logging: *default-logging
+    ports:
+      - "${WB_BIND_HOST:-${ROUTER_BIND_HOST:-127.0.0.1}}:${WB_PORT:-8788}:8788"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8788"
+      API_KEY: "${WB_API_KEY:?set WB_API_KEY in .env}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - ./data/workbuddy/accounts:/app/accounts
+      - ./data/workbuddy/usage:/app/usage
+    networks:
+      - router-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import http.client; c=http.client.HTTPConnection('127.0.0.1',8788,timeout=3); c.request('GET','/health'); raise SystemExit(c.getresponse().status != 200)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  dola:
+    # 合并版适配器：dola-pool 的号池/视频/生图 + 聊天（/v1/chat/completions）
+    # 服务器 CI/CD 通过 .env 的 DOLA_IMAGE 拉取 GHCR 镜像；本地开发可直接 build
+    build:
+      context: ./adapters/dola-unified
+    image: ${DOLA_IMAGE:-router/dola-unified:local}
+    container_name: router-dola
+    restart: unless-stopped
+    mem_limit: 640m
+    logging: *default-logging
+    ports:
+      - "${DOLA_BIND_HOST:-${ROUTER_BIND_HOST:-127.0.0.1}}:${DOLA_PORT:-18081}:8000"
+    environment:
+      PORT: "8000"
+      DOLA_PUBLIC_BASE: "${DOLA_PUBLIC_BASE:-http://127.0.0.1:${DOLA_PORT:-18081}}"
+      DOLA_API_KEYS: "${DOLA_CLIENT_KEY:?set DOLA_CLIENT_KEY in .env}"
+      DOLA_ADMIN_USER: "${DOLA_ADMIN_USER:-admin}"
+      DOLA_ADMIN_PASSWORD: "${DOLA_ADMIN_PASSWORD:-}"
+      DOLA_CHAT_WARMUP_TTL: "${DOLA_CHAT_WARMUP_TTL:-600}"
+      DOLA_IMPERSONATE: "${DOLA_IMPERSONATE:-chrome}"
+      DOLA_PROXY: "${DOLA_PROXY:-}"
+      DOLA_PURE_REGION: "${DOLA_PURE_REGION:-HK}"
+      DOLA_PURE_PC_VERSION: "${DOLA_PURE_PC_VERSION:-3.51.0}"
+      DOLA_DB_PATH: "/data/tasks.db"
+      DOLA_POOL_DB_PATH: "/data/pool_usage.db"
+      DOLA_DOWNLOAD_DIR: "/data/downloads"
+      DOLA_REFERENCE_FILE_DIR: "/data/refs"
+      DOLA_THUMB_DIR: "/data/thumbs"
+      DOLA_PURE_API: "1"
+      DOLA_EGRESS_SUBMIT_INTERVAL_SECONDS: "3"
+      DOLA_EGRESS_THROTTLE_MIN_ACCOUNTS: "1"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - ./data/dola-unified:/data
+    networks:
+      - router-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: router-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *default-logging
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
+    networks:
+      - router-net
+
+networks:
+  router-net:
+    driver: bridge
+
+volumes:
+  sub2api_data:
+  postgres_data:
+  redis_data:

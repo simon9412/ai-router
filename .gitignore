@@ -1,0 +1,25 @@
+# 密钥与运行数据（严禁提交）
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.key
+*.pem
+creds.json
+cookie_state.json
+.dola_*
+
+# Python / 临时文件 / 备份产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+*.log
+*.sql
+*.tgz
+*.bak
