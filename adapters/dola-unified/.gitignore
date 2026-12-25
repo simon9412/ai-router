@@ -26,6 +26,7 @@ update/
 /*.json
 /*.txt
 !requirements.txt
+!requirements-tls.txt
 !README.md
 !deploy-constraints.txt
 !deploy-extra-requirements.txt
