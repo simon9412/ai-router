@@ -113,7 +113,7 @@ def _web_model_hook(web: dict):
     return hook
 
 
-CHAT_WARMUP_TTL = max(0, int(os.getenv("DOLA_CHAT_WARMUP_TTL", "600")))
+CHAT_WARMUP_TTL = max(0, int(os.getenv("DOLA_CHAT_WARMUP_TTL", "86400")))
 _WARMED_AT: dict[tuple[str, str], float] = {}
 _WARM_LOCK = threading.Lock()
 
@@ -289,18 +289,14 @@ def _run_one(
     )
     try:
         if _needs_warmup(account, proxy or ""):
-            try:
-                dola.warmup_login_session(session, headers)
-            except Exception:
-                pass
-            try:
-                dola.dola_api_post_json(session, ctx, "/alice/user/get_web_anon_id", {}, label="get_web_anon_id")
-            except Exception:
-                pass
-            try:
-                dola.dola_api_post_json(session, ctx, "/alice/user/launch", {}, label="launch")
-            except Exception:
-                pass
+            has_ttwid = bool(dola.cookie_dict(session).get("ttwid")) or (
+                "ttwid=" in (dola.state_cookie_header(dola.get_login_state(session)) or "")
+            )
+            if not has_ttwid:
+                try:
+                    dola.warmup_login_session(session, headers)
+                except Exception:
+                    pass
             _mark_warmed(account, proxy or "")
         wait_submit = getattr(pool, "wait_for_egress_submit", None)
         if callable(wait_submit):
